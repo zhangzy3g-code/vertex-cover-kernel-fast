@@ -124,64 +124,113 @@ def sparse_cover(adj, comp):
     return best[0]
 
 
-def mcs_cover(adj, comp, verts):
+def mcs_cover(adj, comp, verts, degrees, relabel):
     # Minimum cover = |V| - maximum independent set, and an independent
     # set is a clique in the complement graph.  Tomita-style branch and
     # bound: greedy colouring of the complement bounds each branch.
-    # Measured faster than degree branching already at average degree
-    # about 3 (random-regular practice graphs included), so this is the
-    # default route for every non-bipartite component that is not very
-    # sparse.
+    # Two measured refinements over the plain version: (1) when the
+    # degree spread is moderate, relabelling vertices by ascending
+    # degree makes the colouring bound much tighter on random graphs;
+    # (2) on near-regular components, colouring from the highest index
+    # down cuts the node count sharply.  The prefix masks of the old
+    # version are replaced by a running mask stripped from the top.
     size = len(verts)
-    complement = [0] * 40
-    degree = [0] * 40
-    for v in verts:
-        complement[v] = comp & ~adj[v] & ~(1 << v)
-        degree[v] = (adj[v] & comp).bit_count()
+    if relabel:
+        ordered = [v for _, v in sorted(zip(degrees, verts))]
+        index = {v: i for i, v in enumerate(ordered)}
+        complement = [0] * size
+        original = [0] * size
+        for v in verts:
+            i = index[v]
+            neighbours = adj[v] & comp
+            mask = 0
+            while neighbours:
+                bit = neighbours & -neighbours
+                mask |= 1 << index[bit.bit_length() - 1]
+                neighbours ^= bit
+            original[i] = mask
+            complement[i] = ((1 << size) - 1) & ~mask & ~(1 << i)
+        full = (1 << size) - 1
+        greedy_order = list(range(size))
+        greedy_adj = original
+    else:
+        complement = [0] * 40
+        for v in verts:
+            complement[v] = comp & ~adj[v] & ~(1 << v)
+        full = comp
+        greedy_order = [v for _, v in sorted(zip(degrees, verts))]
+        greedy_adj = adj
     # First bound: greedy independent set, lowest degree first.
     chosen = 0
     best = 0
-    for v in sorted(verts, key=degree.__getitem__):
-        if not adj[v] & chosen:
+    for v in greedy_order:
+        if not greedy_adj[v] & chosen:
             chosen |= 1 << v
             best += 1
-    best_box = [best]
 
-    def expand(candidates, depth):
-        # Local bindings: this loop is the hot path of the whole entry.
-        comp = complement
-        order = []
-        colours = []
-        uncoloured = candidates
-        colour = 0
-        while uncoloured:
-            colour += 1
-            avail = uncoloured
-            while avail:
-                bit = avail & -avail
-                v = bit.bit_length() - 1
-                order.append(v)
-                colours.append(colour)
-                uncoloured &= ~bit
-                avail &= ~bit
-                avail &= ~comp[v]
-        prefixes = []
-        prefix = 0
-        for u in order:
-            prefixes.append(prefix)
-            prefix |= 1 << u
-        for i in range(len(order) - 1, -1, -1):
-            if depth + colours[i] <= best_box[0]:
-                return
-            v = order[i]
-            rest = prefixes[i] & comp[v]
-            if rest:
-                expand(rest, depth + 1)
-            elif depth + 1 > best_box[0]:
-                best_box[0] = depth + 1
+    if relabel:
+        def expand(candidates, depth, complement=complement):
+            nonlocal best
+            order = []
+            colours = []
+            add_order = order.append
+            add_colour = colours.append
+            uncoloured = candidates
+            colour = 0
+            while uncoloured:
+                colour += 1
+                avail = uncoloured
+                while avail:
+                    bit = avail & -avail
+                    v = bit.bit_length() - 1
+                    add_order(v)
+                    add_colour(colour)
+                    uncoloured &= ~bit
+                    avail &= ~(bit | complement[v])
+            rest_all = candidates
+            for i in range(len(order) - 1, -1, -1):
+                if depth + colours[i] <= best:
+                    return
+                v = order[i]
+                rest_all &= ~(1 << v)
+                rest = rest_all & complement[v]
+                if rest:
+                    expand(rest, depth + 1)
+                elif depth + 1 > best:
+                    best = depth + 1
+    else:
+        def expand(candidates, depth, complement=complement):
+            nonlocal best
+            order = []
+            colours = []
+            add_order = order.append
+            add_colour = colours.append
+            uncoloured = candidates
+            colour = 0
+            while uncoloured:
+                colour += 1
+                avail = uncoloured
+                while avail:
+                    v = avail.bit_length() - 1
+                    bit = 1 << v
+                    add_order(v)
+                    add_colour(colour)
+                    uncoloured &= ~bit
+                    avail &= ~(bit | complement[v])
+            rest_all = candidates
+            for i in range(len(order) - 1, -1, -1):
+                if depth + colours[i] <= best:
+                    return
+                v = order[i]
+                rest_all &= ~(1 << v)
+                rest = rest_all & complement[v]
+                if rest:
+                    expand(rest, depth + 1)
+                elif depth + 1 > best:
+                    best = depth + 1
 
-    expand(comp, 0)
-    return size - best_box[0]
+    expand(full, 0)
+    return size - best
 
 
 def component_cover(adj, comp):
@@ -196,10 +245,16 @@ def component_cover(adj, comp):
     cover = bipartite_cover(adj, comp, verts)
     if cover is not None:
         return cover
-    edges = sum((adj[v] & comp).bit_count() for v in verts) // 2
-    if edges * 2 < len(verts) * 3:
+    degrees = [(adj[v] & comp).bit_count() for v in verts]
+    edges = sum(degrees) // 2
+    # Degree branching only wins on near-trees; everywhere else the
+    # complement MCS above is faster, cubic graphs included.
+    if edges * 4 < len(verts) * 3:
         return sparse_cover(adj, comp)
-    return mcs_cover(adj, comp, verts)
+    spread = max(degrees) - min(degrees)
+    relabel = (4 <= spread <= 10 and edges * 2 <= len(verts) * 11
+               and len(verts) >= 35)
+    return mcs_cover(adj, comp, verts, degrees, relabel)
 
 
 def solve_graph(n, adj):

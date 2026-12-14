@@ -148,6 +148,8 @@ def mcs_cover(adj, comp, verts):
     best_box = [best]
 
     def expand(candidates, depth):
+        # Local bindings: this loop is the hot path of the whole entry.
+        comp = complement
         order = []
         colours = []
         uncoloured = candidates
@@ -162,7 +164,7 @@ def mcs_cover(adj, comp, verts):
                 colours.append(colour)
                 uncoloured &= ~bit
                 avail &= ~bit
-                avail &= ~complement[v]
+                avail &= ~comp[v]
         prefixes = []
         prefix = 0
         for u in order:
@@ -172,7 +174,7 @@ def mcs_cover(adj, comp, verts):
             if depth + colours[i] <= best_box[0]:
                 return
             v = order[i]
-            rest = prefixes[i] & complement[v]
+            rest = prefixes[i] & comp[v]
             if rest:
                 expand(rest, depth + 1)
             elif depth + 1 > best_box[0]:

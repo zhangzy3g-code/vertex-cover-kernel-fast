@@ -233,7 +233,7 @@ def mcs_cover(adj, comp, verts, degrees, relabel):
     return size - best
 
 
-def component_cover(adj, comp):
+def component_cover(adj, comp, flat=None):
     verts = []
     rest = comp
     while rest:
@@ -252,17 +252,76 @@ def component_cover(adj, comp):
     if edges * 4 < len(verts) * 3:
         return sparse_cover(adj, comp)
     spread = max(degrees) - min(degrees)
+    if (spread <= 3 and len(verts) >= 35 and flat is not None
+            and len(verts) * 3 <= edges * 2 <= len(verts) * 8):
+        # Near-regular single component of average degree 3-8 (the
+        # hard case for the MCS below): relabel by degeneracy order
+        # of the complement graph.  The edge list drives both the
+        # triangle counts and the relabelling.
+        tri = [0] * 40
+        for i in range(0, len(flat), 2):
+            u = flat[i]
+            v = flat[i + 1]
+            common = (adj[u] & adj[v]).bit_count()
+            tri[u] += common
+            tri[v] += common
+        # Degeneracy order of the complement graph (peel the vertex
+        # of maximum original degree, triangle count breaking the
+        # score), bucketed by score = 4*degree - triangles.  Labels
+        # follow peel order; colouring the complement from the
+        # highest label down then proves optimality faster.
+        deg = [0] * 40
+        for v, d in zip(verts, degrees):
+            deg[v] = d
+        buckets = [0] * 256
+        for v in verts:
+            buckets[4 * deg[v] - tri[v] + 128] |= 1 << v
+        ordered = []
+        alive = comp
+        top = 255
+        while alive:
+            while not buckets[top]:
+                top -= 1
+            bit = buckets[top] & -buckets[top]
+            v = bit.bit_length() - 1
+            buckets[top] &= ~bit
+            ordered.append(v)
+            alive &= ~bit
+            rest = adj[v] & alive
+            while rest:
+                nbit = rest & -rest
+                u = nbit.bit_length() - 1
+                rest ^= nbit
+                buckets[4 * deg[u] - tri[u] + 128] &= ~nbit
+                deg[u] -= 1
+                buckets[4 * deg[u] - tri[u] + 128] |= nbit
+        index = [-1] * 40
+        for i, v in enumerate(ordered):
+            index[v] = i
+        size = len(verts)
+        new_adj = [0] * size
+        for i in range(0, len(flat), 2):
+            iu = index[flat[i]]
+            iv = index[flat[i + 1]]
+            new_adj[iu] |= 1 << iv
+            new_adj[iv] |= 1 << iu
+        deg0 = [0] * 40
+        for v, d in zip(verts, degrees):
+            deg0[v] = d
+        new_degrees = [deg0[v] for v in ordered]
+        return mcs_cover(new_adj, (1 << size) - 1, list(range(size)),
+                         new_degrees, False)
     relabel = (4 <= spread <= 10 and edges * 2 <= len(verts) * 11
                and len(verts) >= 35)
     return mcs_cover(adj, comp, verts, degrees, relabel)
 
 
-def solve_graph(n, adj):
+def solve_graph(n, adj, flat=None):
     alive = 0
     for v in range(n):
         if adj[v]:
             alive |= 1 << v
-    total = 0
+    comps = []
     while alive:
         seed = alive & -alive
         comp = seed
@@ -277,7 +336,11 @@ def solve_graph(n, adj):
             frontier = neighbours & alive & ~comp
             comp |= frontier
         alive &= ~comp
-        total += component_cover(adj, comp)
+        comps.append(comp)
+    total = 0
+    for comp in comps:
+        total += component_cover(adj, comp,
+                                 flat if len(comps) == 1 else None)
     return total
 
 
@@ -292,13 +355,14 @@ def solve_batch(data):
         m = numbers[pos + 1]
         pos += 2
         adj = [0] * n
+        flat = numbers[pos:pos + 2 * m]
         for _ in range(m):
             u = numbers[pos]
             v = numbers[pos + 1]
             pos += 2
             adj[u] |= 1 << v
             adj[v] |= 1 << u
-        answers.append(str(solve_graph(n, adj)))
+        answers.append(str(solve_graph(n, adj, flat)))
     return ("\n".join(answers) + "\n").encode()
 
 
